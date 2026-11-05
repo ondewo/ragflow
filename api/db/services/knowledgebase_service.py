@@ -480,7 +480,7 @@ class KnowledgebaseService(CommonService):
         )
 
         # Verify tenant exists
-        ok, _t = TenantService.get_by_id(tenant_id)
+        ok, _ = TenantService.get_by_id(tenant_id)
         if not ok:
             return False, get_data_error_result(message="Tenant not found.")
 
@@ -497,7 +497,6 @@ class KnowledgebaseService(CommonService):
 
         # Update parser_config (always override with validated default/merged config)
         payload["parser_config"] = get_parser_config(parser_id, kwargs.get("parser_config"))
-        payload["parser_config"]["llm_id"] = _t.llm_id
 
         return True, payload
 

@@ -176,7 +176,7 @@ def _load_user_app(monkeypatch):
     api_pkg.db = db_mod
 
     tenant_model_service_mod = ModuleType("api.db.joint_services.tenant_model_service")
-    tenant_model_service_mod.ensure_tenant_model_ids_for_params = lambda _tenant_id, params: params
+    tenant_model_service_mod.ensure_tenant_default_model_ids = lambda _tenant_id, params: params
     monkeypatch.setitem(sys.modules, "api.db.joint_services.tenant_model_service", tenant_model_service_mod)
 
     db_models_mod = ModuleType("api.db.db_models")
@@ -895,6 +895,29 @@ def test_tenant_info_and_set_tenant_info_exception_matrix_unit(monkeypatch):
     res = _run(module.set_tenant_info())
     assert res["code"] == module.RetCode.EXCEPTION_ERROR, res
     assert "tenant update boom" in res["message"], res
+
+
+@pytest.mark.p2
+def test_set_tenant_info_refuses_a_default_model_that_cannot_be_resolved_unit(monkeypatch):
+    module = _load_user_app(monkeypatch)
+    _set_request_json(
+        monkeypatch,
+        module,
+        {"tenant_id": "current-user", "llm_id": "l", "embd_id": "e", "asr_id": "a", "img2txt_id": "i"},
+    )
+
+    def _raise_lookup(_tenant_id, _params):
+        raise LookupError("Model l not found for type chat.")
+
+    updates = []
+    monkeypatch.setattr(module, "ensure_tenant_default_model_ids", _raise_lookup)
+    monkeypatch.setattr(module.TenantService, "update_by_id", lambda *args: updates.append(args))
+
+    res = _run(module.set_tenant_info())
+
+    assert res["code"] == module.RetCode.DATA_ERROR, res
+    assert "Model l not found for type chat." in res["message"], res
+    assert updates == []
 
 
 @pytest.mark.p2

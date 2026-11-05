@@ -443,6 +443,44 @@ def ensure_tenant_model_ids_for_params(tenant_id: str, params: dict) -> dict:
     return params
 
 
+def ensure_tenant_default_model_ids(tenant_id: str, params: dict) -> dict:
+    """Resolve the tenant_model ids of the default models a request sets on a tenant.
+
+    Unlike ``ensure_tenant_model_ids_for_params`` this refuses a model it cannot resolve. A default
+    that does not exist or has another type would otherwise be stored without an error, while the
+    old id keeps serving the previous default until that model is deleted.
+
+    A value equal to the stored one is not refused, so a client that sends all default models back
+    is not blocked by one of them having become unresolvable. An empty value clears the default
+    including its id.
+
+    Modifies *params* in-place and returns it.
+
+    Raises:
+        LookupError: If the tenant does not exist, or a changed default model cannot be resolved.
+    """
+    exist, tenant = TenantService.get_by_id(tenant_id)
+    if not exist:
+        raise LookupError("Tenant not found")
+
+    for name_field, (model_type, id_field) in _MODEL_NAME_TO_ID_FIELD_MAP.items():
+        if name_field not in params or id_field in params:
+            continue
+
+        model_name = params[name_field]
+        if not model_name:
+            params[id_field] = None
+            continue
+
+        try:
+            params[id_field] = resolve_model_id(tenant_id, model_type, model_name)
+        except LookupError:
+            if model_name != getattr(tenant, name_field):
+                raise
+            logger.debug("Could not resolve stored %s → %s for tenant %s, skipping", name_field, id_field, tenant_id)
+    return params
+
+
 def get_api_key(tenant_id: str, model_name: str):
     # Try direct model ID (UUID) lookup first
     exist, model_obj = TenantModelService.get_by_id(model_name)

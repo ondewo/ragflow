@@ -452,7 +452,7 @@ def _load_user_app(monkeypatch):
     api_pkg.db = db_mod
 
     tenant_model_service_mod = ModuleType("api.db.joint_services.tenant_model_service")
-    tenant_model_service_mod.ensure_tenant_model_ids_for_params = lambda _tenant_id, params: params
+    tenant_model_service_mod.ensure_tenant_default_model_ids = lambda _tenant_id, params: params
     monkeypatch.setitem(sys.modules, "api.db.joint_services.tenant_model_service", tenant_model_service_mod)
 
     db_models_mod = ModuleType("api.db.db_models")
