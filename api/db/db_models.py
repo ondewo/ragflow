@@ -19,6 +19,7 @@ import inspect
 import logging
 import operator
 import os
+import select
 import sys
 import time
 from datetime import UTC, datetime
@@ -521,16 +522,43 @@ class GaussDBPsycopgRetryMixin(PooledConnectionRetryMixin):
         return None
 
 
+# libpq parameters of every PostgreSQL connection that the postgres section of service_conf.yaml does not set: a connection attempt gives up after connect_timeout s, keepalives and tcp_user_timeout (ms) detect a peer that is gone without closing the connection.
+POSTGRES_CONNECTION_DEFAULTS = {"connect_timeout": 5, "keepalives": 1, "keepalives_idle": 10, "keepalives_interval": 5, "keepalives_count": 3, "tcp_user_timeout": 15000}
+# Longest pause (s) before the next attempt of a statement after a lost connection; it blocks the calling thread, which can be the API server's event loop.
+POSTGRES_MAX_RETRY_DELAY = 1
+
+
 class RetryingPooledPostgresqlDatabase(PooledConnectionRetryMixin, PooledPostgresqlDatabase):
     def __init__(self, *args, **kwargs):
         self.max_retries = kwargs.pop("max_retries", 5)
         self.retry_delay = kwargs.pop("retry_delay", 1)
+        for key, value in POSTGRES_CONNECTION_DEFAULTS.items():
+            kwargs.setdefault(key, value)
         super().__init__(*args, **kwargs)
+
+    def _is_closed(self, conn):
+        # Checked when the pool hands out an idle connection: an idle connection has nothing to read, so data or EOF means that the server or a proxy closed it, e.g. on a leader change.
+        if super()._is_closed(conn):
+            return True
+        try:
+            return bool(select.select([conn], [], [], 0)[0])
+        except (OSError, ValueError):
+            return True
+
+    def _retry_delay(self, attempt):
+        return min(self.retry_delay * (2**attempt), POSTGRES_MAX_RETRY_DELAY)
+
+    def _replace_closed_connection(self):
+        # close_connection() closes connections that other threads checked out long ago (close_stale): the owning thread opens a new one instead of failing and retrying.
+        conn = self._state.conn
+        if conn is not None and conn.closed and not self.in_transaction():
+            self._state.reset()
 
     def execute_sql(self, sql, params=None, commit=True):
         for attempt in range(self.max_retries + 1):
             try:
                 self._raise_if_connection_poisoned()
+                self._replace_closed_connection()
                 return super().execute_sql(sql, params, commit)
             except (OperationalError, InterfaceError) as e:
                 should_retry = is_psycopg_connection_error(e)
@@ -542,19 +570,22 @@ class RetryingPooledPostgresqlDatabase(PooledConnectionRetryMixin, PooledPostgre
                 if should_retry and attempt < self.max_retries:
                     logging.warning(f"PostgreSQL connection issue (attempt {attempt + 1}/{self.max_retries}): {e}")
                     self._handle_connection_loss()
-                    time.sleep(self.retry_delay * (2**attempt))
+                    time.sleep(self._retry_delay(attempt))
                 else:
                     logging.error(f"PostgreSQL execution failure: {e}")
                     raise
         return None
 
     def _handle_connection_loss(self):
+        # The idle connections went through the same server or proxy as the lost one: drop them instead of trying them one by one.
+        self.close_idle()
         return super()._handle_connection_loss()
 
     def begin(self):
         for attempt in range(self.max_retries + 1):
             try:
                 self._raise_if_connection_poisoned()
+                self._replace_closed_connection()
                 return super().begin()
             except (OperationalError, InterfaceError) as e:
                 should_retry = is_psycopg_connection_error(e)
@@ -562,7 +593,7 @@ class RetryingPooledPostgresqlDatabase(PooledConnectionRetryMixin, PooledPostgre
                 if should_retry and attempt < self.max_retries:
                     logging.warning(f"PostgreSQL connection lost during transaction (attempt {attempt + 1}/{self.max_retries})")
                     self._handle_connection_loss()
-                    time.sleep(self.retry_delay * (2**attempt))
+                    time.sleep(self._retry_delay(attempt))
                 else:
                     raise
         return None
