@@ -16,6 +16,7 @@
 import logging
 import random
 from datetime import datetime
+from functools import partial
 from time import monotonic
 
 import xxhash
@@ -1467,7 +1468,11 @@ def queue_raptor_o_graphrag_tasks(sample_doc, ty, priority, fake_doc_id="", doc_
 
     task["doc_ids"] = doc_ids
     DocumentService.begin2parse(task["doc_id"], keep_progress=True)
-    assert REDIS_CONN.queue_product(settings.get_svr_queue_name(priority, ty), message=task), "Can't access Redis. Please check the Redis' status."
+    from api.db.services.task_service import REDIS_UNAVAILABLE_MSG, fail_unqueued_tasks, retry_redis_write
+
+    if not retry_redis_write(partial(REDIS_CONN.queue_product, settings.get_svr_queue_name(priority, ty), message=task), f"Queueing {ty} task {task['id']}"):
+        fail_unqueued_tasks([task["id"]])
+        raise AssertionError(REDIS_UNAVAILABLE_MSG)
     return task["id"]
 
 

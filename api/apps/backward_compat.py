@@ -54,6 +54,7 @@ from api.apps.restful_apis import agent_api, chat_api, chunk_api, dataset_api, d
 from api.apps.restful_apis.system_api import run_health_checks
 from api.apps.services import dataset_api_service, file_api_service
 from api.utils.api_utils import add_tenant_id_to_kwargs, get_data_error_result, get_json_result, get_request_json
+from common.misc_utils import thread_pool_exec
 
 manager = Blueprint("backward_compat", __name__)
 legacy_v1_manager = Blueprint("backward_compat_legacy_v1", __name__)
@@ -197,7 +198,7 @@ async def deprecated_run_graphrag(dataset_id, tenant_id=None):
         dataset_id,
         dataset_id,
     )
-    return _index_result(*dataset_api_service.run_index(dataset_id, tenant_id, "graph"))
+    return _index_result(*await thread_pool_exec(dataset_api_service.run_index, dataset_id, tenant_id, "graph"))
 
 
 @manager.route("/datasets/<dataset_id>/trace_graphrag", methods=["GET"])
@@ -233,7 +234,7 @@ async def deprecated_run_raptor(dataset_id, tenant_id=None):
         dataset_id,
         dataset_id,
     )
-    return _index_result(*dataset_api_service.run_index(dataset_id, tenant_id, "raptor"))
+    return _index_result(*await thread_pool_exec(dataset_api_service.run_index, dataset_id, tenant_id, "raptor"))
 
 
 @manager.route("/datasets/<dataset_id>/trace_raptor", methods=["GET"])

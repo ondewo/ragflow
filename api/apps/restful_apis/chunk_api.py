@@ -280,57 +280,61 @@ async def parse(tenant_id, dataset_id):
     unique_doc_ids, duplicate_messages = check_duplicate_ids(doc_list, "document")
     doc_list = unique_doc_ids
 
-    not_found = []
-    success_count = 0
-    kb_table_num_map = {}
-    for id in doc_list:
-        doc = DocumentService.query(id=id, kb_id=dataset_id)
-        if not doc:
-            not_found.append(id)
-            continue
-        if not doc:
-            return get_error_data_result(message=f"you don't own the document {id}")
-        info = {"run": "1", "progress": 0, "progress_msg": ""}
-        if (
-            DocumentService.filter_update(
-                [
-                    Document.id == id,
-                    ((Document.run.is_null(True)) | (Document.run != TaskStatus.RUNNING.value)),
-                ],
-                info,
-            )
-            == 0
-        ):
-            return get_error_data_result("Can't parse document that is currently being processed")
-        if err := _release_doc_counters(doc[0]):
-            return err
-        index_name = search.index_name(dataset_tenant_id)
-        if settings.docStoreConn.index_exist(index_name, doc[0].kb_id):
-            settings.docStoreConn.delete({"doc_id": id}, index_name, doc[0].kb_id)
-        else:
-            logger.info(
-                "Skipping chunk delete during parse for doc %s: index %s/%s does not exist",
-                id,
-                index_name,
-                doc[0].kb_id,
-            )
-        TaskService.filter_delete([Task.doc_id == id])
-        e, doc = DocumentService.get_by_id(id)
-        doc = doc.to_dict()
-        DocumentService.run(tenant_id, doc, kb_table_num_map, user_id=llm_user_id)
-        success_count += 1
-    if not_found:
-        return get_result(message=f"Documents not found: {not_found}", code=RetCode.DATA_ERROR)
-    if duplicate_messages:
-        if success_count > 0:
-            return get_result(
-                message=f"Partially parsed {success_count} documents with {len(duplicate_messages)} errors",
-                data={"success_count": success_count, "errors": duplicate_messages},
-            )
-        else:
-            return get_error_data_result(message=";".join(duplicate_messages))
+    # Database, document store and Redis work, including the retried queue writes: off the event loop.
+    def _parse_sync():
+        not_found = []
+        success_count = 0
+        kb_table_num_map = {}
+        for id in doc_list:
+            doc = DocumentService.query(id=id, kb_id=dataset_id)
+            if not doc:
+                not_found.append(id)
+                continue
+            if not doc:
+                return get_error_data_result(message=f"you don't own the document {id}")
+            info = {"run": "1", "progress": 0, "progress_msg": ""}
+            if (
+                DocumentService.filter_update(
+                    [
+                        Document.id == id,
+                        ((Document.run.is_null(True)) | (Document.run != TaskStatus.RUNNING.value)),
+                    ],
+                    info,
+                )
+                == 0
+            ):
+                return get_error_data_result("Can't parse document that is currently being processed")
+            if err := _release_doc_counters(doc[0]):
+                return err
+            index_name = search.index_name(dataset_tenant_id)
+            if settings.docStoreConn.index_exist(index_name, doc[0].kb_id):
+                settings.docStoreConn.delete({"doc_id": id}, index_name, doc[0].kb_id)
+            else:
+                logger.info(
+                    "Skipping chunk delete during parse for doc %s: index %s/%s does not exist",
+                    id,
+                    index_name,
+                    doc[0].kb_id,
+                )
+            TaskService.filter_delete([Task.doc_id == id])
+            e, doc = DocumentService.get_by_id(id)
+            doc = doc.to_dict()
+            DocumentService.run(tenant_id, doc, kb_table_num_map, user_id=llm_user_id)
+            success_count += 1
+        if not_found:
+            return get_result(message=f"Documents not found: {not_found}", code=RetCode.DATA_ERROR)
+        if duplicate_messages:
+            if success_count > 0:
+                return get_result(
+                    message=f"Partially parsed {success_count} documents with {len(duplicate_messages)} errors",
+                    data={"success_count": success_count, "errors": duplicate_messages},
+                )
+            else:
+                return get_error_data_result(message=";".join(duplicate_messages))
 
-    return get_result()
+        return get_result()
+
+    return await thread_pool_exec(_parse_sync)
 
 
 @manager.route("/datasets/<dataset_id>/chunks", methods=["DELETE"])  # noqa: F821

@@ -16,8 +16,10 @@
 import logging
 import os
 import random
+import time
 import xxhash
 from datetime import datetime
+from functools import partial
 
 from api.db.db_utils import bulk_insert_into_db
 from deepdoc.parser import PdfParser
@@ -43,6 +45,11 @@ CANVAS_DEBUG_DOC_ID = "dataflow_x"
 GRAPH_RAPTOR_FAKE_DOC_ID = "graph_raptor_x"
 TASK_MAX_LOG_LENGTH = int(os.environ.get("TASK_MAX_LOG_LENGTH", 3000))  # TEXT MAX is 64 KiB bytes!
 DOC_CHUNKING_COUNTER_TTL_SECONDS = 7 * 24 * 3600
+# How long the Redis writes that hand a task to the executors are retried, so a Redis outage as long as a
+# Sentinel failover (detection plus promotion) does not fail the parse. Callers run this off the event loop.
+TASK_QUEUE_RETRY_SECONDS = float(os.environ.get("TASK_QUEUE_RETRY_SECONDS", 30))
+TASK_QUEUE_RETRY_MAX_DELAY_SECONDS = 4.0
+REDIS_UNAVAILABLE_MSG = "Can't access Redis. Please check the Redis' status."
 # Lowercased names from normalize_layout_recognizer, the same keys rag.app.naive.PARSERS uses.
 UNSPLIT_TASK_PARSERS = {"mineru", "paddleocr", "somark", "tcadp parser"}
 
@@ -105,6 +112,45 @@ def is_doc_chunking_aborted(doc_id: str) -> bool:
     except Exception:
         logging.exception("Failed to read chunking abort marker for doc %s", doc_id)
         return False
+
+
+def retry_redis_write(write, description: str) -> bool:
+    """Call ``write`` until it returns True or ``TASK_QUEUE_RETRY_SECONDS`` have passed.
+
+    The RedisDB helpers catch connection errors and return False, so a falsy
+    result is the signal to retry, with exponential backoff.
+    """
+    deadline = time.monotonic() + TASK_QUEUE_RETRY_SECONDS
+    delay = 0.5
+    attempt = 1
+    while True:
+        if write():
+            if attempt > 1:
+                logging.info("%s succeeded on attempt %d", description, attempt)
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            logging.error("%s failed %d times within %.0fs", description, attempt, TASK_QUEUE_RETRY_SECONDS)
+            return False
+        logging.warning("%s failed on attempt %d, retrying in %.1fs", description, attempt, min(delay, remaining))
+        time.sleep(min(delay, remaining))
+        delay = min(delay * 2, TASK_QUEUE_RETRY_MAX_DELAY_SECONDS)
+        attempt += 1
+
+
+def fail_unqueued_tasks(task_ids: list[str]) -> None:
+    """Fail tasks whose row exists but whose queue message could not be written.
+
+    No executor ever picks such a task up, and its progress of 0 would keep
+    the document "parsing" forever. Failing it the way the executor fails a
+    task moves the document to FAIL, from where it can be parsed again.
+    """
+    msg = datetime.now().strftime("%H:%M:%S") + " [ERROR]Failed to queue the task: " + REDIS_UNAVAILABLE_MSG
+    for task_id in task_ids:
+        try:
+            TaskService.update_progress(task_id, {"progress": -1, "progress_msg": msg})
+        except Exception:
+            logging.exception("Failed to mark unqueued task %s as failed", task_id)
 
 
 def credit_doc_chunking_task(doc_id: str, task_id: str) -> int | None:
@@ -600,10 +646,12 @@ def queue_tasks(doc: dict, bucket: str, name: str, priority: int, user_id: str |
 
     unfinished_task_array = [task for task in parse_task_array if task["progress"] < 1.0]
     chunking_n = sum(1 for task in unfinished_task_array if not task.get("task_type"))
-    if chunking_n > 0:
-        assert seed_doc_chunking_counter(doc["id"], chunking_n), "Can't access Redis. Please check the Redis' status."
+    queued_n = 0
     try:
+        if chunking_n > 0 and not retry_redis_write(partial(seed_doc_chunking_counter, doc["id"], chunking_n), f"Seeding the chunking counter of document {doc['id']}"):
+            raise AssertionError(REDIS_UNAVAILABLE_MSG)
         llm_user_id = normalize_llm_user_id(user_id) or normalize_llm_user_id(doc.get("llm_user_id"))
+        queue_name = settings.get_svr_queue_name(priority, suffix)
         for unfinished_task in unfinished_task_array:
             message = dict(unfinished_task)
             if llm_user_id:
@@ -611,9 +659,13 @@ def queue_tasks(doc: dict, bucket: str, name: str, priority: int, user_id: str |
                 # this onto the in-memory task and installs it as LLM request context
                 # so embedding HTTP calls can forward OpenAI ``user``.
                 message["user_id"] = llm_user_id
-            assert REDIS_CONN.queue_product(settings.get_svr_queue_name(priority, suffix), message=message), "Can't access Redis. Please check the Redis' status."
+            # Retry only this message: the ones before it are already in the queue.
+            if not retry_redis_write(partial(REDIS_CONN.queue_product, queue_name, message=message), f"Queueing task {unfinished_task['id']} of document {doc['id']}"):
+                raise AssertionError(REDIS_UNAVAILABLE_MSG)
+            queued_n += 1
     except Exception:
         abort_doc_chunking_counter(doc["id"])
+        fail_unqueued_tasks([task["id"] for task in unfinished_task_array[queued_n:]])
         raise
 
 
@@ -714,7 +766,8 @@ def queue_dataflow(
     if llm_user_id:
         task["user_id"] = llm_user_id
 
-    if not REDIS_CONN.queue_product(settings.get_svr_queue_name(priority, "common"), message=task):
-        return False, "Can't access Redis. Please check the Redis' status."
+    if not retry_redis_write(partial(REDIS_CONN.queue_product, settings.get_svr_queue_name(priority, "common"), message=task), f"Queueing dataflow task {task_id} of document {doc_id}"):
+        fail_unqueued_tasks([task_id])
+        return False, REDIS_UNAVAILABLE_MSG
 
     return True, ""

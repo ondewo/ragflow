@@ -31,6 +31,7 @@ from api.utils.validation_utils import (
     validate_and_parse_request_args,
 )
 from common.constants import RetCode
+from common.misc_utils import thread_pool_exec
 
 
 @manager.route("/datasets/tags/aggregation", methods=["GET"])  # noqa: F821
@@ -1306,7 +1307,8 @@ async def run_index(tenant_id, dataset_id):
     index_type = request.args.get("type", "")
     index_type = index_type.lower()
     try:
-        success, result = dataset_api_service.run_index(dataset_id, tenant_id, index_type)
+        # Database and Redis work, including the retried queue write: off the event loop.
+        success, result = await thread_pool_exec(dataset_api_service.run_index, dataset_id, tenant_id, index_type)
         if success:
             return get_result(data=result)
         else:
