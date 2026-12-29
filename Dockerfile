@@ -200,7 +200,14 @@ RUN --mount=type=cache,id=ragflow_apt,target=/var/cache/apt,sharing=locked \
     arch="$(uname -m)"; \
     if [ "$arch" = "arm64" ] || [ "$arch" = "aarch64" ]; then \
         # ARM64 (macOS/Apple Silicon or Linux aarch64) \
-        ACCEPT_EULA=Y apt install -y unixodbc-dev msodbcsql18; \
+        ACCEPT_EULA=Y apt install -y unixodbc-dev msodbcsql18 && \
+        # RAGFlow asks for "ODBC Driver 17 for SQL Server", which Microsoft does not build for ARM64: \
+        # register version 18 under that name too. \
+        driver="$(odbcinst -q -d -n 'ODBC Driver 18 for SQL Server' | sed -n 's/^Driver=//p')" && \
+        test -f "$driver" && \
+        printf '[ODBC Driver 17 for SQL Server]\nDescription=Microsoft ODBC Driver 18 for SQL Server\nDriver=%s\n' "$driver" > /tmp/odbc17.ini && \
+        odbcinst -i -d -f /tmp/odbc17.ini && \
+        rm /tmp/odbc17.ini; \
     else \
         # x86_64 or others \
         ACCEPT_EULA=Y apt install -y unixodbc-dev msodbcsql17; \
@@ -210,13 +217,19 @@ RUN --mount=type=cache,id=ragflow_apt,target=/var/cache/apt,sharing=locked \
 
 
 # Add dependencies of selenium
-RUN --mount=type=bind,from=infiniflow/ragflow_deps:latest,source=/chrome-linux64-121-0-6167-85,target=/chrome-linux64.zip \
-    unzip /chrome-linux64.zip && \
-    mv chrome-linux64 /opt/chrome && \
-    ln -s /opt/chrome/chrome /usr/local/bin/
-RUN --mount=type=bind,from=infiniflow/ragflow_deps:latest,source=/chromedriver-linux64-121-0-6167-85,target=/chromedriver-linux64.zip \
-    unzip -j /chromedriver-linux64.zip chromedriver-linux64/chromedriver && \
-    mv chromedriver /usr/local/bin/ && \
+# Chrome for Testing has Linux ARM64 builds only since version 153, so ARM64 gets a newer Chrome than x86_64.
+RUN --mount=type=bind,from=infiniflow/ragflow_deps:latest,source=/,target=/deps \
+    set -e; \
+    case "$(uname -m)" in \
+        x86_64) platform=linux64; version=121-0-6167-85 ;; \
+        aarch64) platform=linux-arm64; version=159-0-8154-112 ;; \
+        *) echo "Unsupported architecture: $(uname -m)" >&2; exit 1 ;; \
+    esac; \
+    unzip "/deps/chrome-${platform}-${version}"; \
+    mv "chrome-${platform}" /opt/chrome; \
+    ln -s /opt/chrome/chrome /usr/local/bin/; \
+    unzip -j "/deps/chromedriver-${platform}-${version}" "chromedriver-${platform}/chromedriver"; \
+    mv chromedriver /usr/local/bin/; \
     rm -f /usr/bin/google-chrome
 
 RUN --mount=type=bind,from=infiniflow/ragflow_deps:latest,source=/,target=/deps \
@@ -267,6 +280,12 @@ RUN --mount=type=cache,id=ragflow_uv,target=/root/.cache/uv,sharing=locked \
     # some proxies missing RedisPipelineLpopOperation) — always re-fetching
     # the locked version avoids serving a half-broken cached copy.
     uv sync --python 3.13 --frozen --refresh-package litellm && \
+    # mini-racer, py-mini-racer and akracer all write py_mini_racer/, in no fixed order. Only mini-racer has an ARM64 \
+    # library that loads on a kernel with 64 KB pages: write its files last. \
+    if [ "$(uname -m)" = "aarch64" ]; then \
+        uv sync --python 3.13 --frozen --reinstall-package mini-racer && \
+        .venv/bin/python3 -c 'from py_mini_racer import MiniRacer; assert MiniRacer().eval("6*7") == 42' || exit 1; \
+    fi && \
     # Ensure pip is available in the venv for runtime package installation (fixes #12651)
     .venv/bin/python3 -m ensurepip --upgrade
 
